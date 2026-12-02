@@ -1,0 +1,85 @@
+#!/usr/bin/env bash
+set -uo pipefail
+
+show_cooling_status() {
+    local service_state=$1
+    local hwmon= name chip pwm mode mode_name source label temperature rpm
+
+    for name in /sys/class/hwmon/hwmon*/name; do
+        if IFS= read -r chip 2>/dev/null < "$name" && [[ $chip == nct6798 ]]; then
+            hwmon=${name%/name}
+            break
+        fi
+    done
+
+    if [[ -z $hwmon ]] || ! IFS= read -r pwm 2>/dev/null < "$hwmon/pwm2"; then
+        printf 'Nuvoton nct6798 sensor unavailable.\n'
+        return
+    fi
+
+    printf '%-22s %s%% (%s/255)\n' 'Radiator Fan PWM:' "$(( (pwm * 100 + 127) / 255 ))" "$pwm"
+
+    IFS= read -r mode 2>/dev/null < "$hwmon/pwm2_enable" || mode=
+    case "$mode" in
+        0) mode_name='Full Speed' ;;
+        1) mode_name='Manual' ;;
+        2) mode_name='Thermal Cruise' ;;
+        3) mode_name='Speed Cruise' ;;
+        4) mode_name='Smart Fan III' ;;
+        5) mode_name='Q-Fan / Smart Fan IV' ;;
+        *) mode_name='Unknown' ;;
+    esac
+    printf '%-22s %s\n' 'Control Mode:' "$mode_name"
+
+    case "$mode" in
+        2|4|5)
+            if IFS= read -r source 2>/dev/null < "$hwmon/pwm2_temp_sel" && [[ $source =~ ^[0-9]+$ ]] &&
+                IFS= read -r temperature 2>/dev/null < "$hwmon/temp${source}_input"; then
+                IFS= read -r label 2>/dev/null < "$hwmon/temp${source}_label" || label="temp$source"
+                printf '%-22s %s\n' 'Temperature Source:' "$label"
+                printf '%-22s %s\n' 'Control Temperature:' \
+                    "$(LC_ALL=C awk -v t="$temperature" 'BEGIN {printf "%.1f°C", t / 1000}')"
+            else
+                printf '%-22s %s\n' 'Temperature Source:' 'Unknown'
+            fi
+            ;;
+        1)
+            if [[ $service_state == active ]]; then
+                printf '%-22s %s\n' 'Temperature Source:' 'AMD Tctl'
+            else
+                printf '%-22s %s\n' 'Temperature Source:' 'None (fixed output)'
+            fi
+            ;;
+        0|3) printf '%-22s %s\n' 'Temperature Source:' 'None' ;;
+        *) printf '%-22s %s\n' 'Temperature Source:' 'Unknown' ;;
+    esac
+
+    if IFS= read -r rpm 2>/dev/null < "$hwmon/fan2_input"; then
+        printf '%-22s %s RPM\n' 'Radiator Fan RPM:' "$rpm"
+    fi
+    if IFS= read -r rpm 2>/dev/null < "$hwmon/fan6_input"; then
+        printf '%-22s %s RPM\n' 'FAN6 Speed:' "$rpm"
+    fi
+}
+
+if ! command -v sensors >/dev/null; then
+    printf 'cputemp: install the lm-sensors package first.\n' >&2
+    exit 1
+fi
+
+printf '===== CPU Temperature =====\n'
+temperature_status=0
+if temperatures=$(LC_ALL=C.UTF-8 sensors -A 'k10temp-*' 'coretemp-*' 2>/dev/null |
+    grep -E '^(Tctl|Tdie|Tccd[0-9]+|temp[0-9]+|Package id [0-9]+|Core [0-9]+):'); then
+    printf '%s\n' "$temperatures"
+else
+    printf 'CPU temperature sensor unavailable.\n'
+    temperature_status=1
+fi
+
+service_state=$(systemctl is-active radiator-fan.service 2>/dev/null) || true
+printf '\n===== Cooling Status =====\n'
+show_cooling_status "$service_state"
+printf '\n===== Fan Control =====\n%s\n' "${service_state:-unavailable}"
+
+exit "$temperature_status"
